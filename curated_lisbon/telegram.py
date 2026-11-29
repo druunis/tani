@@ -49,9 +49,15 @@ class Telegram:
         with urlopen(f"https://api.telegram.org/file/bot{self.token}/{path}", timeout=20) as response:
             return response.read()
 
-    def send(self, chat, text, buttons=()):
+    def send(self, chat, text, buttons=(), *, keyboard=()):
         fields = {"chat_id": chat, "text": text}
-        if buttons:
+        if keyboard:
+            fields["reply_markup"] = {
+                "keyboard": [[{"text": label} for label in row] for row in keyboard],
+                "resize_keyboard": True,
+                "is_persistent": True,
+            }
+        elif buttons:
             fields["reply_markup"] = {"inline_keyboard": [
                 [{"text": label, "callback_data": value}] for label, value in buttons
             ]}

@@ -15,6 +15,11 @@ STATUSES = {
     "pending": ("Under review", "На модерации"), "published": ("Approved", "Одобрено"),
     "rejected": ("Rejected", "Отклонено"),
 }
+MARKET_MENU = (
+    ("browse", "🛍 Catalog", "🛍 Каталог"),
+    ("sell", "➕ Sell an item", "➕ Продать вещь"),
+    ("mine", "📋 My listings", "📋 Мои объявления"),
+)
 
 
 class Marketplace:
@@ -73,6 +78,8 @@ class Marketplace:
             if text == "/location" or not user["zone"]:
                 return send("Choose your approximate area.", "Выберите примерный район.",
                             [(zone, f"zone:{i}") for i, zone in enumerate(ZONES)])
+            if not action:
+                action = next((target for target, en, ru in MARKET_MENU if text in (en, ru)), "")
             if text.startswith("/start "):
                 payload = text.split(maxsplit=1)[1]
                 if re.fullmatch(r"item_[0-9]{1,18}", payload):
@@ -150,11 +157,10 @@ class Marketplace:
             if text.startswith("/") or not user["editing"]:
                 if user["editing"] and text in ("/start", "/cancel"):
                     db.execute("UPDATE users SET editing=NULL, edit_field=NULL WHERE id=?", (user_id,))
-                return send("Find something beautiful.", "Найдите что-нибудь красивое.", [
-                    (local("New arrivals", "Новые объявления"), "browse"),
-                    (local("Sell an item", "Продать вещь"), "sell"),
-                    (local("My listings", "Мои объявления"), "mine"),
-                ])
+                labels = [local(en, ru) for _, en, ru in MARKET_MENU]
+                db.commit()
+                return self.market.send(user_id, local("What would you like to do?", "Что хотите сделать?"),
+                                        keyboard=[labels[:1], labels[1:]])
             row = db.execute("SELECT * FROM listings WHERE id=? AND seller=? AND status IN ('draft','changes')",
                              (user["editing"], user_id)).fetchone()
             if row is None:
