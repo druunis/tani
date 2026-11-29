@@ -380,6 +380,8 @@ class Marketplace:
         }
         buttons = []
         messages = [notice, row["reason"] or ""]
+        if not missing:
+            messages.append(self.card(row))
         if field or missing:
             messages.append(prompts[field or missing])
             if not field and missing == "title" and os.environ.get("OPENAI_API_KEY"):
@@ -391,7 +393,6 @@ class Marketplace:
             messages.append(local("Set a public username in Telegram Settings, then open the draft again.",
                                   "Задайте публичное имя в настройках Telegram и снова откройте черновик."))
         else:
-            messages.append(self.card(row))
             buttons.append((local("Submit for review", "На модерацию"), f"submit:{listing_id}"))
         for name, label in zip(FIELDS, (local("Edit title", "Изменить название"),
                                        local("Edit price", "Изменить цену"),

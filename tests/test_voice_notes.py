@@ -42,7 +42,13 @@ class VoiceNoteTest(unittest.TestCase):
         with self.store.connect() as db:
             draft = db.execute("SELECT title,brand,price,description,zone,status FROM listings").fetchone()
         self.assertEqual(tuple(draft), ("Marni skirt", "Marni", 20000, "Bought in Paris.", "Estrela", "draft"))
-        self.assertIn("Voice note transcribed", str(self.market.send.call_args))
+        _, preview, buttons = self.market.send.call_args.args
+        self.assertIn("Voice note transcribed", preview)
+        self.assertIn("Marni skirt", preview)
+        self.assertIn("€200.00", preview)
+        self.assertLess(preview.index("Bought in Paris."), preview.index("Add at least one photo."))
+        self.assertIn(("Edit description", "description:1"), buttons)
+        self.assertNotIn(("Submit for review", "submit:1"), buttons)
 
     def test_without_draft_or_with_failed_transcription(self):
         with patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}), patch(
