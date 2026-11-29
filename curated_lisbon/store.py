@@ -2,6 +2,8 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
+from .dialogue import ATTRIBUTES, TRANSLATIONS
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY, lang TEXT, accepted INTEGER NOT NULL DEFAULT 0,
@@ -44,6 +46,10 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             if "edit_field" not in {column["name"] for column in db.execute("PRAGMA table_info(users)")}:
                 db.execute("ALTER TABLE users ADD COLUMN edit_field TEXT")
+            columns = {column["name"] for column in db.execute("PRAGMA table_info(listings)")}
+            for name in (*ATTRIBUTES, *TRANSLATIONS):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE listings ADD COLUMN {name} TEXT")
 
     @contextmanager
     def connect(self):

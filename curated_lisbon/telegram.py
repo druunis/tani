@@ -22,7 +22,8 @@ class Telegram:
             boundary = uuid.uuid4().hex
             headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
             parts = [
-                f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+                (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+                f'{json.dumps(value) if isinstance(value, (dict, list)) else value}\r\n').encode()
                 for name, value in fields.items()
             ]
             parts.append(

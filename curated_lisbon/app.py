@@ -4,7 +4,10 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from .dialogue import FIELDS, LIMITS, extract, price_cents
+from PIL import Image
+
+from .dialogue import ATTRIBUTES, FIELDS, LIMITS, TRANSLATIONS, extract, price_cents
+from .images import prepare_photo
 from .store import Store
 from .telegram import Telegram, TelegramError
 
@@ -31,10 +34,15 @@ class Marketplace:
         self.staff = staff
 
     @staticmethod
-    def card(row):
+    def card(row, lang=None):
         price = row["price"]
         amount = f"€{price // 100}.{price % 100:02d}" if price is not None else "—"
-        return f'#{row["id"]} · {row["title"] or "—"}\n{amount} · {row["zone"]}\n\n{row["description"] or "—"}'
+        title = (row[f"title_{lang}"] if lang in ("ru", "en") else None) or row["title"]
+        description = (row[f"description_{lang}"] if lang in ("ru", "en") else None) or row["description"]
+        attributes = " · ".join(row[name] for name in ("brand", "size", "condition") if row[name])
+        heading = "\n".join(part for part in (f'#{row["id"]} · {title or "—"}',
+                                                attributes, f'{amount} · {row["zone"]}') if part)
+        return f"{heading}\n\n{description or '—'}"
 
     def market_update(self, actor, message, action):
         user_id = actor["id"]
@@ -108,7 +116,7 @@ class Marketplace:
             page = re.fullmatch(r"browse:([0-9]{1,19})", action)
             if action == "browse" or text == "/catalog" or page:
                 db.commit()
-                return self.catalog(db, user_id, local, page[1] if page else None)
+                return self.catalog(db, user_id, local, user["lang"], page[1] if page else None)
             match = re.fullmatch(
                 r"(item|album|own|edit|revise|submit|clear|photos|title|price|description):([0-9]{1,19})", action
             )
@@ -137,7 +145,7 @@ class Marketplace:
                         buttons.append({"text": local("View all photos", "Посмотреть все фото"),
                                         "callback_data": f"album:{listing_id}"})
                     buttons.append({"text": local("Catalog", "Каталог"), "callback_data": "browse"})
-                    details = self.card(row)
+                    details = self.card(row, user["lang"])
                     if photos and len(details.encode("utf-16-le")) // 2 > 1024:
                         self.send_buyer_card(user_id, details.split("\n\n", 1)[0], [], photos[0])
                         photos = []
@@ -171,7 +179,10 @@ class Marketplace:
                 db.commit()
                 if verb == "photos":
                     self.show_photos(db, listing_id, user_id, self.market)
-                return self.draft_view(user_id, local, row, count, user["username"], field)
+                cover = db.execute("SELECT file FROM photos WHERE listing=? ORDER BY message LIMIT 1",
+                                   (listing_id,)).fetchone()
+                return self.draft_view(user_id, local, row, count, user["username"], field,
+                                       cover=cover["file"] if cover and verb != "photos" else None)
             if text.startswith("/") or not user["editing"]:
                 if user["editing"] and text in ("/start", "/cancel"):
                     db.execute("UPDATE users SET editing=NULL, edit_field=NULL WHERE id=?", (user_id,))
@@ -187,6 +198,8 @@ class Marketplace:
             field = user["edit_field"]
             expected = field or next((name for name in FIELDS if not row[name]), None)
             notice = ""
+            photo_id = None
+            photo = None
             if message.get("photo"):
                 inserted = db.execute("""INSERT OR IGNORE INTO photos(listing, message, file)
                                           SELECT ?, ?, ? WHERE (SELECT COUNT(*) FROM photos WHERE listing=?) < 10""",
@@ -196,24 +209,37 @@ class Marketplace:
                 notice = (local(f"Photo added · {count}/10", f"Фото добавлено · {count}/10") if inserted
                           else local(f"Photos · {count}/10", f"Фото · {count}/10"))
                 text = message.get("caption", "")
+                if inserted and (count == 1 or text):
+                    photo_id = message["photo"][-1]["file_id"]
             text = text.strip()
-            if text:
+            if text or (photo_id and os.environ.get("OPENAI_API_KEY")):
                 if len(text) > 3500:
                     return send("Please shorten your message to 3,500 characters.",
                                 "Сократите сообщение до 3500 символов.")
+                if text and not photo_id and not row["category"] and os.environ.get("OPENAI_API_KEY"):
+                    cover = db.execute("SELECT file FROM photos WHERE listing=? ORDER BY message LIMIT 1",
+                                       (listing_id,)).fetchone()
+                    photo_id = cover["file"] if cover else None
                 db.commit()
-                changes = extract(text, expected, row, user["lang"])
+                if photo_id and os.environ.get("OPENAI_API_KEY"):
+                    try:
+                        photo = prepare_photo(self.market.download(photo_id))
+                    except (OSError, ValueError, Image.DecompressionBombError, TelegramError):
+                        logging.warning("Unable to prepare listing photo for recognition")
+                changes = extract(text, expected, row, user["lang"], photo)
                 updates = {}
-                for name, limit in LIMITS.items():
+                for name, limit in (LIMITS | ATTRIBUTES).items():
+                    if name == "condition" and not text:
+                        continue
                     value = changes.get(name)
                     if isinstance(value, str) and value.strip():
                         if len(value.strip()) <= limit:
                             updates[name] = value.strip()
-                        else:
+                        elif name in FIELDS:
                             field = name
                             notice = local(f"Please use up to {limit} characters.",
                                            f"Введите не больше {limit} символов.")
-                if "price" in changes:
+                if text and "price" in changes:
                     price = price_cents(changes["price"])
                     if price:
                         updates["price"] = price
@@ -223,10 +249,20 @@ class Marketplace:
                                        "Введите положительную цену, например 200 евро или 200,50.")
                 if field in updates:
                     field = None
+                zone = changes.get("zone")
+                if isinstance(zone, str):
+                    for known_zone in ZONES:
+                        if (known_zone.casefold() == zone.strip().casefold()
+                                and re.search(rf"(?<!\w){re.escape(known_zone)}(?!\w)", text, re.IGNORECASE)):
+                            updates["zone"] = known_zone
+                            break
+                for name, limit in TRANSLATIONS.items():
+                    if name.rsplit("_", 1)[0] in updates:
+                        value = changes.get(name)
+                        updates[name] = value.strip() if isinstance(value, str) and 0 < len(value.strip()) <= limit else None
                 if updates:
-                    db.execute("""UPDATE listings SET title=COALESCE(?, title), price=COALESCE(?, price),
-                                  description=COALESCE(?, description) WHERE id=?""",
-                               (*(updates.get(name) for name in FIELDS), listing_id))
+                    assignments = ", ".join(f"{name}=?" for name in updates)
+                    db.execute(f"UPDATE listings SET {assignments} WHERE id=?", (*updates.values(), listing_id))
                 db.execute("UPDATE users SET edit_field=? WHERE id=?", (field, user_id))
                 reply = changes.get("reply")
                 if not notice and isinstance(reply, str):
@@ -237,9 +273,13 @@ class Marketplace:
             count = db.execute("SELECT COUNT(*) FROM photos WHERE listing=?", (listing_id,)).fetchone()[0]
             row = db.execute("SELECT * FROM listings WHERE id=?", (listing_id,)).fetchone()
             db.commit()
-            self.draft_view(user_id, local, row, count, user["username"], field, notice)
+            cover = db.execute("SELECT file FROM photos WHERE listing=? ORDER BY message LIMIT 1",
+                               (listing_id,)).fetchone()
+            self.draft_view(user_id, local, row, count, user["username"], field, notice,
+                            cover=cover["file"] if cover else None,
+                            prepared=photo if cover and cover["file"] == photo_id else None)
 
-    def draft_view(self, user_id, local, row, count, username, field=None, notice=""):
+    def draft_view(self, user_id, local, row, count, username, field=None, notice="", cover=None, prepared=None):
         listing_id = row["id"]
         missing = next((name for name in FIELDS if not row[name]), None)
         prompts = {
@@ -272,9 +312,15 @@ class Marketplace:
                 (local(f"View photos · {count}/10", f"Посмотреть фото · {count}/10"), f"photos:{listing_id}"),
                 (local("Remove all photos", "Удалить все фото"), f"clear:{listing_id}"),
             ])
-        self.market.send(user_id, "\n\n".join(message for message in messages if message), buttons)
+        text = "\n\n".join(message for message in messages if message)
+        if cover and not field and not missing and username:
+            markup = [{"text": label, "callback_data": action} for label, action in buttons]
+            if len(text.encode("utf-16-le")) // 2 <= 1024:
+                return self.send_buyer_card(user_id, text, markup, cover, prepared=prepared)
+            self.send_buyer_card(user_id, self.card(row).split("\n\n", 1)[0], [], cover, prepared=prepared)
+        self.market.send(user_id, text, buttons)
 
-    def catalog(self, db, user_id, local, before):
+    def catalog(self, db, user_id, local, lang, before):
         rows = db.execute("""
             SELECT listings.*,
                 (SELECT file FROM photos WHERE listing = listings.id ORDER BY message LIMIT 1) AS cover
@@ -293,17 +339,20 @@ class Marketplace:
             if index == CATALOG_PAGE_SIZE - 1 and len(rows) > CATALOG_PAGE_SIZE:
                 buttons.append({"text": local("Show more", "Показать ещё"),
                                 "callback_data": f'browse:{row["id"]}'})
-            title = " ".join((row["title"] or local("Untitled item", "Без названия")).split())[:150]
+            translated = row["title_ru" if lang == "ru" else "title_en"]
+            title = " ".join((translated or row["title"] or local("Untitled item", "Без названия")).split())[:150]
             price = row["price"]
             amount = f"€{price // 100}.{price % 100:02d}" if price is not None else "—"
             self.send_buyer_card(user_id, f'{title}\n{amount} · {row["zone"]}', buttons, row["cover"])
 
-    def send_buyer_card(self, user_id, text, buttons, photo):
+    def send_buyer_card(self, user_id, text, buttons, photo, *, prepared=None):
         fields = {"chat_id": user_id}
         if buttons:
             fields["reply_markup"] = {"inline_keyboard": [[button] for button in buttons]}
         if photo:
             try:
+                if prepared:
+                    return self.market.call("sendPhoto", photo_bytes=prepared, caption=text, **fields)
                 return self.market.call("sendPhoto", photo=photo, caption=text, **fields)
             except TelegramError as error:
                 if error.code != 400:
