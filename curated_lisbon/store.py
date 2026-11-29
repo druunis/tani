@@ -26,6 +26,18 @@ CREATE TABLE IF NOT EXISTS reviews (
     listing INTEGER NOT NULL REFERENCES listings(id), curator INTEGER NOT NULL,
     decision TEXT NOT NULL, reason TEXT, created TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS reservations (
+    listing INTEGER PRIMARY KEY REFERENCES listings(id),
+    buyer INTEGER NOT NULL REFERENCES users(id), expires TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS favourites (
+    buyer INTEGER NOT NULL REFERENCES users(id), listing INTEGER NOT NULL REFERENCES listings(id),
+    PRIMARY KEY (buyer, listing)
+);
+CREATE TABLE IF NOT EXISTS reports (
+    listing INTEGER NOT NULL REFERENCES listings(id), buyer INTEGER NOT NULL REFERENCES users(id),
+    created TEXT NOT NULL, PRIMARY KEY (listing, buyer)
+);
 CREATE TABLE IF NOT EXISTS curator_input (
     curator INTEGER PRIMARY KEY, listing INTEGER NOT NULL REFERENCES listings(id),
     submission INTEGER NOT NULL, action TEXT NOT NULL

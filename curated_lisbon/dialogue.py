@@ -7,7 +7,7 @@ from urllib.request import Request, urlopen
 
 
 FIELDS = ("title", "price", "description")
-ATTRIBUTES = {"brand": 60, "size": 30, "condition": 100, "category": 60}
+ATTRIBUTES = {"brand": 60, "size": 30, "condition": 100, "category": 60, "material": 60}
 TRANSLATIONS = {"title_en": 150, "title_ru": 150, "description_en": 1200, "description_ru": 1200}
 LIMITS = {"title": 150, "description": 2800}
 PRICE = r"[0-9]{1,8}(?:[.,][0-9]{1,2})?"
@@ -77,12 +77,12 @@ def interpret(key, text, expected, row, lang, photo=None):
                 {"role": "system", "content":
                  "You interpret one seller message for a Telegram fashion listing. "
                  "Return a JSON object with only changed or explicitly supplied fields "
-                 "title, price (string in EUR), description, brand, size, condition, category, zone. "
+                 "title, price (string in EUR), description, brand, size, condition, category, material, zone. "
                  "If title or description changes, also return its English and Russian versions "
                  "as title_en/title_ru or description_en/description_ru. Preserve existing facts on edits. "
                  "Use an attached photo for clearly visible garment type, pattern or color. "
                  "Only use seller-provided or legibly labeled brand and size. Never guess a size system. "
-                 "Condition, price and Lisbon area must come from the seller's text. "
+                 "Material, condition, price and Lisbon area must come from the seller's text. "
                  "Create a concise descriptive title and description in the seller's language from confirmed facts; preserve defects. "
                  "Keep size as supplied, without inferring EU or another system. "
                  "Once enough facts are provided, return the changes rather than asking for confirmation. "

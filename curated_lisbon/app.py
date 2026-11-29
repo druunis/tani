@@ -3,6 +3,9 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
 
 from PIL import Image
 
@@ -12,7 +15,7 @@ from .store import Store
 from .telegram import Telegram, TelegramError
 
 ZONES = ("Estrela", "Alvalade", "Alcântara", "Campo de Ourique", "Lisboa", "Cascais",
-         "Oeiras", "Sintra", "Amadora", "Loures", "Odivelas", "Almada", "Seixal")
+         "Oeiras", "Sintra", "Amadora", "Loures", "Odivelas", "Almada", "Seixal", "Príncipe Real")
 STATUSES = {
     "draft": ("Draft", "Черновик"), "changes": ("Changes requested", "Требуются правки"),
     "pending": ("Under review", "На модерации"), "published": ("Approved", "Одобрено"),
@@ -22,6 +25,7 @@ MARKET_MENU = (
     ("browse", "🛍 Catalog", "🛍 Каталог"),
     ("sell", "➕ Sell an item", "➕ Продать вещь"),
     ("mine", "📋 My listings", "📋 Мои объявления"),
+    ("saved", "♡ Favourites", "♡ Избранное"),
 )
 CATALOG_PAGE_SIZE = 4
 
@@ -39,7 +43,7 @@ class Marketplace:
         amount = f"€{price // 100}.{price % 100:02d}" if price is not None else "—"
         title = (row[f"title_{lang}"] if lang in ("ru", "en") else None) or row["title"]
         description = (row[f"description_{lang}"] if lang in ("ru", "en") else None) or row["description"]
-        attributes = " · ".join(row[name] for name in ("brand", "size", "condition") if row[name])
+        attributes = " · ".join(row[name] for name in ("brand", "size", "condition", "material") if row[name])
         heading = "\n".join(part for part in (f'#{row["id"]} · {title or "—"}',
                                                 attributes, f'{amount} · {row["zone"]}') if part)
         return f"{heading}\n\n{description or '—'}"
@@ -117,42 +121,35 @@ class Marketplace:
             if action == "browse" or text == "/catalog" or page:
                 db.commit()
                 return self.catalog(db, user_id, local, user["lang"], page[1] if page else None)
-            match = re.fullmatch(
-                r"(item|album|own|edit|revise|submit|clear|photos|title|price|description):([0-9]{1,19})", action
+            if action == "saved" or text == "/favourites":
+                rows = db.execute("""SELECT l.id, l.title FROM favourites f JOIN listings l ON l.id=f.listing
+                                     WHERE f.buyer=? AND l.status='published' AND l.expires>?
+                                     ORDER BY l.id DESC""", (user_id, self.store.now())).fetchall()
+                for i in range(0, max(len(rows), 1), 20):
+                    send("Favourites" if rows else "No active favourites.",
+                         "Избранное" if rows else "Нет активных объявлений в избранном.",
+                         [(row["title"][:60], f'item:{row["id"]}') for row in rows[i:i + 20]])
+                return
+            buyer_action = re.fullmatch(
+                r"(item|album|contact|today|location|similar|reserve|release|save|unsave|report):([0-9]{1,19})", action
             )
+            if buyer_action:
+                verb, listing_id = buyer_action.groups()
+                return self.buyer_update(db, user, local, verb, listing_id)
+            match = re.fullmatch(r"(own|edit|revise|submit|clear|photos|title|price|description):([0-9]{1,19})", action)
             if match:
                 verb, listing_id = match.groups()
                 row = db.execute("SELECT * FROM listings WHERE id=?", (listing_id,)).fetchone()
-                if row is None or (verb not in ("item", "album") and row["seller"] != user_id):
+                if row is None or row["seller"] != user_id:
                     return send("Listing unavailable.", "Объявление недоступно.")
-                if verb in ("item", "album"):
-                    db.commit()
-                    if row["status"] != "published" or not row["expires"] or row["expires"] <= self.store.now():
-                        return send("Listing unavailable.", "Объявление недоступно.")
-                    photos = [p["file"] for p in db.execute(
-                        "SELECT file FROM photos WHERE listing=? ORDER BY message LIMIT 10", (listing_id,)
-                    )]
-                    if verb == "album" and len(photos) > 1:
-                        return self.market.call("sendMediaGroup", chat_id=user_id, media=[
-                            {"type": "photo", "media": photo} for photo in photos
-                        ])
-                    username = db.execute("SELECT username FROM users WHERE id=?", (row["seller"],)).fetchone()[0]
-                    buttons = []
-                    if username:
-                        buttons.append({"text": local("Message seller", "Написать продавцу"),
-                                        "url": f"https://t.me/{username}"})
-                    if len(photos) > 1:
-                        buttons.append({"text": local("View all photos", "Посмотреть все фото"),
-                                        "callback_data": f"album:{listing_id}"})
-                    buttons.append({"text": local("Catalog", "Каталог"), "callback_data": "browse"})
-                    details = self.card(row, user["lang"])
-                    if photos and len(details.encode("utf-16-le")) // 2 > 1024:
-                        self.send_buyer_card(user_id, details.split("\n\n", 1)[0], [], photos[0])
-                        photos = []
-                    return self.send_buyer_card(user_id, details, buttons, photos[0] if photos else None)
                 if verb == "own":
                     db.commit()
-                    return self.market.send(user_id, self.card(row) + "\n\n" + local(*STATUSES[row["status"]]))
+                    reserved = row["status"] == "published" and row["expires"] and db.execute(
+                        "SELECT 1 FROM reservations WHERE listing=? AND expires>?",
+                        (listing_id, self.store.now()),
+                    ).fetchone() and row["expires"] > self.store.now()
+                    status = local("Reserved", "Забронировано") if reserved else local(*STATUSES[row["status"]])
+                    return self.market.send(user_id, self.card(row) + "\n\n" + status)
                 if verb == "revise" and row["status"] == "rejected":
                     db.execute("UPDATE listings SET status='changes' WHERE id=? AND status='rejected'", (listing_id,))
                     row = db.execute("SELECT * FROM listings WHERE id=?", (listing_id,)).fetchone()
@@ -229,7 +226,7 @@ class Marketplace:
                 changes = extract(text, expected, row, user["lang"], photo)
                 updates = {}
                 for name, limit in (LIMITS | ATTRIBUTES).items():
-                    if name == "condition" and not text:
+                    if name in ("condition", "material") and not text:
                         continue
                     value = changes.get(name)
                     if isinstance(value, str) and value.strip():
@@ -320,6 +317,137 @@ class Marketplace:
             self.send_buyer_card(user_id, self.card(row).split("\n\n", 1)[0], [], cover, prepared=prepared)
         self.market.send(user_id, text, buttons)
 
+    def buyer_update(self, db, user, local, verb, listing):
+        buyer = user["id"]
+        now = self.store.now()
+        row = db.execute("""SELECT l.*, u.username AS seller_username
+                            FROM listings l JOIN users u ON u.id=l.seller
+                            WHERE l.id=? AND l.status='published' AND l.expires>?""", (listing, now)).fetchone()
+
+        def send(en, ru, buttons=()):
+            db.commit()
+            return self.market.send(buyer, local(en, ru), buttons)
+
+        if not row:
+            return send("Listing unavailable.", "Объявление недоступно.", [(local("Catalog", "Каталог"), "browse")])
+        back = [(local("Back to item", "К объявлению"), f"item:{listing}")]
+        owner = buyer == row["seller"]
+        if verb == "reserve":
+            if owner:
+                return send("You cannot reserve your own listing.", "Своё объявление нельзя забронировать.", back)
+            expires = min(row["expires"], (datetime.fromisoformat(now) + timedelta(hours=48)).isoformat())
+            result = db.execute("""INSERT INTO reservations (listing, buyer, expires)
+                                   SELECT id, ?, ? FROM listings WHERE id=? AND status='published' AND expires>?
+                                   ON CONFLICT(listing) DO UPDATE SET buyer=excluded.buyer, expires=excluded.expires
+                                   WHERE reservations.expires<=?""", (buyer, expires, listing, now, now))
+            return send("Reserved for you." if result.rowcount else "This item already has an active reservation.",
+                        "Вещь забронирована за вами." if result.rowcount else "У вещи уже есть активная бронь.", back)
+        if verb == "release":
+            result = db.execute("DELETE FROM reservations WHERE listing=? AND buyer=? AND expires>?",
+                                (listing, buyer, now))
+            return send("Reservation cancelled." if result.rowcount else "You have no active reservation.",
+                        "Бронь отменена." if result.rowcount else "У вас нет активной брони.", back)
+        if verb == "save":
+            db.execute("INSERT OR IGNORE INTO favourites VALUES (?, ?)", (buyer, listing))
+            return send("Added to favourites.", "Добавлено в избранное.", back)
+        if verb == "unsave":
+            db.execute("DELETE FROM favourites WHERE buyer=? AND listing=?", (buyer, listing))
+            return send("Removed from favourites.", "Удалено из избранного.", back)
+        if verb == "report":
+            if owner:
+                return send("You cannot report your own listing.", "Нельзя пожаловаться на своё объявление.", back)
+            result = db.execute("INSERT OR IGNORE INTO reports VALUES (?, ?, ?)", (listing, buyer, now))
+            return send("Report added to the moderation queue." if result.rowcount else "You already reported this item.",
+                        "Жалоба добавлена в очередь модерации." if result.rowcount else "Вы уже отправили жалобу.", back)
+        db.commit()
+        reservation = db.execute("SELECT buyer, expires FROM reservations WHERE listing=? AND expires>?",
+                                 (listing, now)).fetchone()
+        username = row["seller_username"]
+        if verb in ("contact", "today"):
+            if not username:
+                return send("Seller contact is unavailable.", "Контакт продавца недоступен.", back)
+            if verb == "today" and reservation and reservation["buyer"] != buyer:
+                return send("This item is currently reserved.", "Вещь сейчас забронирована.", back)
+            url = f"https://t.me/{username}"
+            if verb == "today":
+                title = row[f'title_{user["lang"]}'] or row["title"]
+                url += "?" + urlencode({"text": local(f"Hi! Is {title} available for pickup today?",
+                                                        f"Здравствуйте! Можно сегодня забрать «{title}»?")})
+            return self.send_buyer_card(buyer, local("Open the seller’s Telegram chat.", "Откройте чат с продавцом."),
+                                        [{"text": local("Open chat", "Открыть чат"), "url": url}], None)
+        if verb == "location":
+            query = urlencode({"api": 1, "query": f'{row["zone"]}, Portugal'})
+            return self.send_buyer_card(buyer, local(f'Approximate area · {row["zone"]}',
+                                                    f'Примерный район · {row["zone"]}'),
+                                        [{"text": local("Open map", "Карта"),
+                                          "url": "https://www.google.com/maps/search/?" + query}], None)
+        if verb == "similar":
+            rows = db.execute("""SELECT id, title FROM listings WHERE id!=? AND status='published' AND expires>?
+                                 AND (category=? COLLATE NOCASE OR brand=? COLLATE NOCASE OR zone=?)
+                                 ORDER BY (category IS ? COLLATE NOCASE AND category IS NOT NULL) DESC,
+                                          (brand IS ? COLLATE NOCASE AND brand IS NOT NULL) DESC,
+                                          abs(price - ?), id DESC LIMIT 5""",
+                              (listing, now, row["category"], row["brand"], row["zone"],
+                               row["category"], row["brand"], row["price"])).fetchall()
+            return send("Similar items" if rows else "No similar active listings.",
+                        "Похожие вещи" if rows else "Похожих активных объявлений пока нет.",
+                        [(item["title"][:60], f'item:{item["id"]}') for item in rows] + back)
+
+        photos = [photo["file"] for photo in db.execute(
+            "SELECT file FROM photos WHERE listing=? ORDER BY message LIMIT 10", (listing,)
+        )]
+        if verb == "album":
+            if len(photos) > 1:
+                return self.market.call("sendMediaGroup", chat_id=buyer, media=[
+                    {"type": "photo", "media": photo} for photo in photos
+                ])
+            return self.send_buyer_card(buyer, local("Original photo", "Исходное фото") if photos else
+                                        local("No photos available.", "Нет доступных фото."), [], photos[0] if photos else None)
+
+        saved = db.execute("SELECT 1 FROM favourites WHERE buyer=? AND listing=?", (buyer, listing)).fetchone()
+        buttons = []
+
+        def button(en, ru, action):
+            buttons.append({"text": local(en, ru), "callback_data": f"{action}:{listing}"})
+
+        if username:
+            button("Contact seller", "Связаться с продавцом", "contact")
+        availability = local("Available", "Доступно")
+        if reservation:
+            zone = ZoneInfo("Europe/Lisbon")
+            end = datetime.fromisoformat(reservation["expires"]).astimezone(zone).strftime("%d %b %H:%M")
+            if reservation["buyer"] == buyer:
+                availability = local(f"Reserved for you until {end} (Lisbon)", f"Ваша бронь до {end} (Лиссабон)")
+                button("Cancel reservation", "Отменить бронь", "release")
+            else:
+                availability = local("Reserved", "Забронировано")
+        elif not owner:
+            button("Reserve for up to 48 hours", "Забронировать до 48 часов", "reserve")
+        if username and not owner and (not reservation or reservation["buyer"] == buyer):
+            button("Available today?", "Можно забрать сегодня?", "today")
+        if saved:
+            button("Remove from favourites", "Убрать из избранного", "unsave")
+        else:
+            button("Add to favourites", "В избранное", "save")
+        button("Show location", "Показать район", "location")
+        if photos:
+            button("View original photos", "Исходные фото", "album")
+        button("Find similar items", "Похожие вещи", "similar")
+        if not owner:
+            button("Report listing", "Пожаловаться", "report")
+        buttons.append({"text": local("Catalog", "Каталог"), "callback_data": "browse"})
+        details = self.card(row, user["lang"])
+        if row["category"]:
+            details = f'{row["category"]}\n{details}'
+        details += "\n\n" + availability + " · " + local("Curator approved", "Одобрено куратором")
+        if row["published"]:
+            date = datetime.fromisoformat(row["published"]).astimezone(ZoneInfo("Europe/Lisbon")).date()
+            details += f" · {date.isoformat()}"
+        if photos and len(details.encode("utf-16-le")) // 2 > 1024:
+            self.send_buyer_card(buyer, details.split("\n\n", 1)[0], [], photos[0])
+            photos = []
+        return self.send_buyer_card(buyer, details, buttons, photos[0] if photos else None)
+
     def catalog(self, db, user_id, local, lang, before):
         rows = db.execute("""
             SELECT listings.*,
@@ -374,6 +502,15 @@ class Marketplace:
         text = message.get("text", "").strip()
         queue_button = [("Back to dashboard", "queue")]
         with self.store.connect() as db:
+            if action == "reports":
+                rows = db.execute("""SELECT l.id, l.title, COUNT(*) AS reports
+                                     FROM reports r JOIN listings l ON l.id=r.listing
+                                     WHERE l.status='published' AND l.expires>?
+                                     GROUP BY l.id ORDER BY MAX(r.created) DESC LIMIT 20""",
+                                  (self.store.now(),)).fetchall()
+                lines = [f'#{row["id"]} · {row["title"][:100]} · {row["reports"]}' for row in rows]
+                return self.admin.send(user_id, "\n".join(["Reported active listings", *lines])
+                                       if lines else "No reported active listings.", queue_button)
             page = re.fullmatch(r"next:([0-9]{1,19})", action)
             if text in ("/start", "/queue", "/cancel") or action == "queue" or page:
                 db.execute("DELETE FROM curator_input WHERE curator=?", (user_id,))
@@ -384,10 +521,10 @@ class Marketplace:
                                     f'Pending · {counts.get("pending", 0)}\n'
                                     f'Approved · {counts.get("published", 0)}\n'
                                     f'Rejected · {counts.get("rejected", 0)}',
-                                    [("Refresh dashboard", "queue")])
+                                    [("Refresh dashboard", "queue"), ("Reported listings", "reports")])
                 return self.next_review(db, user_id, page[1] if page else "0")
 
-            match = re.fullmatch(r"(review|approve|photos|edit|changes|reject|title|description|price|zone|brand|size|condition|category):([0-9]{1,19}):([0-9]{1,19})", action)
+            match = re.fullmatch(r"(review|approve|photos|edit|changes|reject|title|description|price|zone|brand|size|condition|category|material):([0-9]{1,19}):([0-9]{1,19})", action)
             if match:
                 verb, listing, submission = match.groups()
                 row = db.execute("""SELECT * FROM listings
