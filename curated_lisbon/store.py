@@ -70,6 +70,9 @@ class Store:
                 db.execute("ALTER TABLE photos ADD COLUMN processed TEXT")
             if "cover" not in photo_columns:
                 db.execute("ALTER TABLE photos ADD COLUMN cover INTEGER NOT NULL DEFAULT 0")
+            for name in ("preview_token", "preview_file"):
+                if name not in photo_columns:
+                    db.execute(f"ALTER TABLE photos ADD COLUMN {name} TEXT")
             columns = {column["name"] for column in db.execute("PRAGMA table_info(listings)")}
             for name in (*ATTRIBUTES, *TRANSLATIONS):
                 if name not in columns:

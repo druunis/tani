@@ -60,3 +60,21 @@ def product_photo(data):
     corrected = image.point(lambda value: round(value * gain))
     neutral = Image.new("RGB", image.size, (240, 240, 240))
     return jpeg(Image.composite(corrected, neutral, foreground))
+
+
+def edit_photo(data, operation):
+    image = load_photo(data)
+    if operation == "light":
+        # Lift shadows and midtones while tapering the lift near white.
+        image = image.point(lambda value: round(value + 0.55 * value * (1 - value / 255) ** 2))
+    elif operation == "crop":
+        width, height = image.size
+        crop_width = min(width, max(1, height * 4 // 5))
+        crop_height = min(height, max(1, width * 5 // 4))
+        left, top = (width - crop_width) // 2, (height - crop_height) // 2
+        image = image.crop((left, top, left + crop_width, top + crop_height))
+    elif operation == "rotate":
+        image = image.transpose(Image.Transpose.ROTATE_270)
+    else:
+        raise ValueError("Unknown photo edit")
+    return jpeg(image)

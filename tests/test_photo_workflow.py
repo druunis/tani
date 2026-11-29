@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 from PIL import Image, ImageDraw
 
 from curated_lisbon.app import Marketplace
-from curated_lisbon.images import product_photo
+from curated_lisbon.images import edit_photo, product_photo
 from curated_lisbon.store import Store
 
 
@@ -32,6 +32,18 @@ class PhotoWorkflowTest(unittest.TestCase):
             self.assertEqual(image.getpixel((20, 20)), (240, 240, 240))
             self.assertLess(image.getpixel((130, 150))[0], image.getpixel((150, 280))[0] - 25)
         self.assertIsNone(product_photo(sample(flat_background=False)))
+
+    def test_manual_adjustments_work_on_busy_backgrounds(self):
+        source = sample(flat_background=False)
+        with Image.open(BytesIO(edit_photo(source, "light"))) as image:
+            self.assertEqual(image.size, (320, 400))
+            self.assertGreater(image.getpixel((150, 280))[0], 100)
+            self.assertLess(image.getpixel((130, 150))[0], image.getpixel((150, 280))[0] - 25)
+        with Image.open(BytesIO(edit_photo(source, "rotate"))) as image:
+            self.assertEqual(image.size, (400, 320))
+        rotated = edit_photo(source, "rotate")
+        with Image.open(BytesIO(edit_photo(rotated, "crop"))) as image:
+            self.assertEqual(image.size, (256, 320))
 
     @patch.dict("os.environ", {"OPENAI_API_KEY": ""})
     def test_cover_replacement_curator_and_buyer_views(self):
@@ -61,16 +73,32 @@ class PhotoWorkflowTest(unittest.TestCase):
             photos = db.execute("SELECT file,processed,cover FROM photos ORDER BY cover DESC,message").fetchall()
             self.assertEqual([tuple(photo) for photo in photos],
                              [("original-12", "edited-12", 1), ("original-10", "edited-10", 0)])
+        market.call.return_value = {"photo": [{"file_id": "manual-edit"}]}
+        app.market_update(seller, {}, "light:1:12")
+        apply, discard = [b["callback_data"] for b in market.call.call_args.kwargs["reply_markup"]["inline_keyboard"][0]]
+        with store.connect() as db:
+            self.assertEqual(db.execute("SELECT processed FROM photos WHERE message=12").fetchone()[0], "edited-12")
+        app.market_update(buyer, {}, apply)
+        self.assertIn("no longer available", str(market.send.call_args))
+        app.market_update(seller, {}, discard)
+        app.market_update(seller, {}, apply)
+        self.assertIn("no longer available", str(market.send.call_args))
+        app.market_update(seller, {}, "light:1:12")
+        apply = market.call.call_args.kwargs["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        app.market_update(seller, {}, apply)
+        with store.connect() as db:
+            self.assertEqual(tuple(db.execute("SELECT file,processed FROM photos WHERE message=12").fetchone()),
+                             ("original-12", "manual-edit"))
         app.market_update(seller, {}, "submit:1")
         app.market_update(seller, {}, "original:1:12")
         self.assertIn("no longer editable", str(market.send.call_args))
         app.admin_update({"id": 3}, {}, "photos:1:1")
         self.assertIn("original-12", str(market.download.call_args_list[-2]))
         app.admin_update({"id": 3}, {}, "processed:1:1")
-        self.assertIn("edited-12", str(market.download.call_args_list[-2]))
+        self.assertIn("manual-edit", str(market.download.call_args_list[-2]))
         app.admin_update({"id": 3}, {}, "approve:1:1")
         app.market_update(buyer, {}, "item:1")
-        self.assertEqual(market.call.call_args.kwargs["photo"], "edited-12")
+        self.assertEqual(market.call.call_args.kwargs["photo"], "manual-edit")
         app.market_update(buyer, {}, "album:1")
         self.assertEqual([photo["media"] for photo in market.call.call_args.kwargs["media"]],
                          ["original-12", "original-10"])

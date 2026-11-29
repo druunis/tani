@@ -4,13 +4,14 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from secrets import token_hex
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from PIL import Image
 
 from .dialogue import ATTRIBUTES, FIELDS, LIMITS, TRANSLATIONS, extract, price_cents
-from .images import prepare_photo, product_photo
+from .images import edit_photo, prepare_photo, product_photo
 from .store import Store
 from .telegram import Telegram, TelegramError
 
@@ -136,15 +137,39 @@ class Marketplace:
             if buyer_action:
                 verb, listing_id = buyer_action.groups()
                 return self.buyer_update(db, user, local, verb, listing_id)
-            photo_action = re.fullmatch(r"(cover|replace|original):([0-9]{1,19}):([0-9]{1,19})", action)
+            confirm = re.fullmatch(r"(apply|discard):([a-f0-9]{16})", action)
+            if confirm:
+                verb, token = confirm.groups()
+                value = "preview_file" if verb == "apply" else "processed"
+                saved = db.execute(f"""UPDATE photos SET processed={value}, preview_token=NULL, preview_file=NULL
+                                       WHERE preview_token=? AND listing IN (
+                                           SELECT id FROM listings WHERE seller=? AND status IN ('draft','changes')
+                                       ) RETURNING listing""", (token, user_id)).fetchone()
+                if not saved:
+                    return send("This preview is no longer available.", "Этот предпросмотр уже недоступен.")
+                feedback = ("Edit applied.", "Правка применена.") if verb == "apply" else (
+                    "Preview discarded.", "Предпросмотр отменён.")
+                return send(*feedback, [(local("Back to photos", "К фотографиям"), f'photos:{saved["listing"]}')])
+            photo_action = re.fullmatch(r"(cover|replace|original|photoedit|light|crop|rotate):([0-9]{1,19}):([0-9]{1,19})", action)
             if photo_action:
                 verb, listing, photo_message = photo_action.groups()
-                selected = db.execute("""SELECT p.message FROM photos p JOIN listings l ON l.id=p.listing
+                selected = db.execute("""SELECT p.file, p.processed FROM photos p JOIN listings l ON l.id=p.listing
                                          WHERE p.listing=? AND p.message=? AND l.seller=?
                                          AND l.status IN ('draft','changes')""",
                                       (listing, photo_message, user_id)).fetchone()
                 if not selected:
                     return send("Photo is no longer editable.", "Фото уже недоступно для изменения.")
+                if verb == "photoedit":
+                    return send("Choose an adjustment. You’ll see a preview before saving.",
+                                "Выберите правку. Перед сохранением появится предпросмотр.", [
+                                    (local("Brighten", "Осветлить"), f"light:{listing}:{photo_message}"),
+                                    (local("Crop to 4:5", "Обрезать до 4:5"), f"crop:{listing}:{photo_message}"),
+                                    (local("Rotate right", "Повернуть вправо"), f"rotate:{listing}:{photo_message}"),
+                                    (local("Back to photos", "К фотографиям"), f"photos:{listing}"),
+                                ])
+                if verb in ("light", "crop", "rotate"):
+                    db.commit()
+                    return self.preview_photo_edit(db, user_id, local, listing, photo_message, verb, selected)
                 if verb == "replace":
                     db.execute("""UPDATE users SET edit_field=CASE WHEN editing=? THEN edit_field END,
                                   editing=?, replace_photo=? WHERE id=?""",
@@ -156,7 +181,7 @@ class Marketplace:
                     db.execute("UPDATE photos SET cover=(message=?) WHERE listing=?", (photo_message, listing))
                     return send("Cover updated.", "Обложка обновлена.",
                                 [(local("Back to draft", "К черновику"), f"edit:{listing}")])
-                db.execute("UPDATE photos SET processed=NULL WHERE listing=? AND message=?", (listing, photo_message))
+                db.execute("UPDATE photos SET processed=NULL, preview_token=NULL, preview_file=NULL WHERE listing=? AND message=?", (listing, photo_message))
                 return send("The original will be used for this photo.", "Для этого фото будет использован оригинал.",
                             [(local("Back to photos", "К фотографиям"), f"photos:{listing}")])
             match = re.fullmatch(r"(own|edit|revise|submit|clear|photos|title|price|description):([0-9]{1,19})", action)
@@ -194,6 +219,7 @@ class Marketplace:
                         db.commit()
                         return self.draft_view(user_id, local, row, count, user["username"], field)
                     db.execute("UPDATE listings SET status='pending', reason=NULL, submission=submission+1 WHERE id=?", (listing_id,))
+                    db.execute("UPDATE photos SET preview_token=NULL, preview_file=NULL WHERE listing=?", (listing_id,))
                     db.execute("UPDATE users SET editing=NULL, edit_field=NULL, replace_photo=NULL WHERE id=? AND editing=?", (user_id, listing_id))
                     return send("Sent for curator review.", "Отправлено на модерацию.")
                 if verb in ("photos", "clear"):
@@ -228,6 +254,7 @@ class Marketplace:
                 replacement = user["replace_photo"]
                 if replacement:
                     inserted = db.execute("""UPDATE OR IGNORE photos SET message=?, file=?, processed=NULL,
+                                             preview_token=NULL, preview_file=NULL,
                                              cover=(message=(SELECT message FROM photos WHERE listing=?
                                                             ORDER BY cover DESC, message LIMIT 1))
                                              WHERE listing=? AND message=? AND NOT EXISTS (
@@ -546,11 +573,36 @@ class Marketplace:
                        (preview["photo"][-1]["file_id"], listing, message))
             db.commit()
 
+    def preview_photo_edit(self, db, user, local, listing, message, operation, asset):
+        token = token_hex(8)
+        try:
+            data = self.market.download(asset["processed"] or asset["file"])
+            image = edit_photo(data, operation)
+            result = self.market.call(
+                "sendPhoto", chat_id=user, photo_bytes=image,
+                caption=local("Preview · Apply to use this version.", "Предпросмотр · Нажмите «Применить», чтобы сохранить."),
+                reply_markup={"inline_keyboard": [[
+                    {"text": local("Apply", "Применить"), "callback_data": f"apply:{token}"},
+                    {"text": local("Discard", "Отменить"), "callback_data": f"discard:{token}"},
+                ]]},
+            )
+            db.execute("UPDATE photos SET preview_token=?, preview_file=? WHERE listing=? AND message=?",
+                       (token, result["photo"][-1]["file_id"], listing, message))
+            db.commit()
+        except (OSError, ValueError, Image.DecompressionBombError, TelegramError, KeyError, IndexError, TypeError):
+            logging.warning("Unable to preview listing photo edit")
+            return self.market.send(user, local("Could not preview the edit. The photo is unchanged.",
+                                                "Не удалось показать правку. Фото не изменилось."),
+                                    [(local("Back to photos", "К фотографиям"), f"photos:{listing}")])
+
     def manage_photos(self, db, user_id, local, listing):
         assets = db.execute("SELECT * FROM photos WHERE listing=? ORDER BY cover DESC, message", (listing,)).fetchall()
         for index, asset in enumerate(assets):
             ref = f'{listing}:{asset["message"]}'
-            buttons = [{"text": local("Replace photo", "Заменить фото"), "callback_data": f"replace:{ref}"}]
+            buttons = [
+                {"text": local("Edit photo", "Редактировать фото"), "callback_data": f"photoedit:{ref}"},
+                {"text": local("Replace photo", "Заменить фото"), "callback_data": f"replace:{ref}"},
+            ]
             if index:
                 buttons.append({"text": local("Set as cover", "Сделать обложкой"), "callback_data": f"cover:{ref}"})
             if asset["processed"]:
