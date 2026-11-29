@@ -4,6 +4,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+from .dialogue import FIELDS, LIMITS, extract, price_cents
 from .store import Store
 from .telegram import Telegram, TelegramError
 
@@ -102,7 +103,7 @@ class Marketplace:
                 return send("New arrivals" if rows else "No published items yet.",
                             "Новые объявления" if rows else "Пока нет опубликованных объявлений.",
                             [((r["title"] or "")[:60], f'item:{r["id"]}') for r in rows])
-            match = re.fullmatch(r"(item|own|edit|revise|submit|clear):([0-9]{1,18})", action)
+            match = re.fullmatch(r"(item|own|edit|revise|submit|clear|photos|title|price|description):([0-9]{1,18})", action)
             if match:
                 verb, listing_id = match.groups()
                 row = db.execute("SELECT * FROM listings WHERE id=?", (listing_id,)).fetchone()
@@ -125,25 +126,30 @@ class Marketplace:
                     verb = "edit"
                 if row["status"] not in ("draft", "changes"):
                     return send("This listing is no longer editable.", "Это объявление уже нельзя редактировать.")
-                if verb == "edit":
-                    db.execute("UPDATE users SET editing=? WHERE id=?", (listing_id, user_id))
+                field = user["edit_field"] if user["editing"] == row["id"] else None
+                if verb == "edit" or verb in FIELDS:
+                    field = verb if verb in FIELDS else field
+                    db.execute("UPDATE users SET editing=?, edit_field=? WHERE id=?",
+                               (listing_id, field, user_id))
                 if verb == "clear":
                     db.execute("DELETE FROM photos WHERE listing=?", (listing_id,))
                 count = db.execute("SELECT COUNT(*) FROM photos WHERE listing=?", (listing_id,)).fetchone()[0]
                 if verb == "submit":
-                    if not all((count, row["title"], row["description"], row["price"], user["username"])):
-                        return send("Add a title, description, price, photo and a public Telegram username.",
-                                    "Добавьте название, описание, цену, фото и публичное имя Telegram.")
+                    if field or not all((count, row["title"], row["description"], row["price"], user["username"])):
+                        db.execute("UPDATE users SET editing=?, edit_field=? WHERE id=?",
+                                   (listing_id, field, user_id))
+                        db.commit()
+                        return self.draft_view(user_id, local, row, count, user["username"], field)
                     db.execute("UPDATE listings SET status='pending', reason=NULL, submission=submission+1 WHERE id=?", (listing_id,))
-                    db.execute("UPDATE users SET editing=NULL WHERE id=? AND editing=?", (user_id, listing_id))
+                    db.execute("UPDATE users SET editing=NULL, edit_field=NULL WHERE id=? AND editing=?", (user_id, listing_id))
                     return send("Sent for curator review.", "Отправлено на модерацию.")
                 db.commit()
-                if verb != "clear":
+                if verb == "photos":
                     self.show_photos(db, listing_id, user_id, self.market)
-                return self.preview(user_id, local, row, count)
+                return self.draft_view(user_id, local, row, count, user["username"], field)
             if text.startswith("/") or not user["editing"]:
                 if user["editing"] and text in ("/start", "/cancel"):
-                    db.execute("UPDATE users SET editing=NULL WHERE id=?", (user_id,))
+                    db.execute("UPDATE users SET editing=NULL, edit_field=NULL WHERE id=?", (user_id,))
                 return send("Find something beautiful.", "Найдите что-нибудь красивое.", [
                     (local("New arrivals", "Новые объявления"), "browse"),
                     (local("Sell an item", "Продать вещь"), "sell"),
@@ -154,42 +160,95 @@ class Marketplace:
             if row is None:
                 return send("Open a draft with /sell.", "Откройте черновик через /sell.")
             listing_id = row["id"]
+            field = user["edit_field"]
+            expected = field or next((name for name in FIELDS if not row[name]), None)
+            notice = ""
             if message.get("photo"):
-                db.execute("""INSERT OR IGNORE INTO photos(listing, message, file)
-                              SELECT ?, ?, ? WHERE (SELECT COUNT(*) FROM photos WHERE listing=?) < 10""",
-                           (listing_id, message["message_id"], message["photo"][-1]["file_id"], listing_id))
-                if message.get("media_group_id"):
-                    return
-            elif text:
-                parts = text.split("\n", 2)
-                if len(parts) != 3 or not parts[0].strip() or not parts[2].strip() or len(text) > 3000:
-                    return send("Send three lines: title, price in EUR, then description with condition and defects.",
-                                "Отправьте три строки: название, цена в EUR, затем описание с состоянием и дефектами.")
-                amount = parts[1].strip().replace(",", ".")
-                if not re.fullmatch(r"[0-9]{1,8}(\.[0-9]{1,2})?", amount):
-                    return send("Use a price such as 120 or 120.50.", "Введите цену, например 120 или 120,50.")
-                euros, _, cents = amount.partition(".")
-                price = int(euros) * 100 + int(cents.ljust(2, "0"))
-                if not price:
-                    return send("Price must be greater than zero.", "Цена должна быть больше нуля.")
-                db.execute("UPDATE listings SET title=?, description=?, price=? WHERE id=?",
-                           (parts[0].strip(), parts[2].strip(), price, listing_id))
+                inserted = db.execute("""INSERT OR IGNORE INTO photos(listing, message, file)
+                                          SELECT ?, ?, ? WHERE (SELECT COUNT(*) FROM photos WHERE listing=?) < 10""",
+                                      (listing_id, message["message_id"],
+                                       message["photo"][-1]["file_id"], listing_id)).rowcount
+                count = db.execute("SELECT COUNT(*) FROM photos WHERE listing=?", (listing_id,)).fetchone()[0]
+                notice = (local(f"Photo added · {count}/10", f"Фото добавлено · {count}/10") if inserted
+                          else local(f"Photos · {count}/10", f"Фото · {count}/10"))
+                text = message.get("caption", "")
+            text = text.strip()
+            if text:
+                if len(text) > 3500:
+                    return send("Please shorten your message to 3,500 characters.",
+                                "Сократите сообщение до 3500 символов.")
+                db.commit()
+                changes = extract(text, expected, row, user["lang"])
+                updates = {}
+                for name, limit in LIMITS.items():
+                    value = changes.get(name)
+                    if isinstance(value, str) and value.strip():
+                        if len(value.strip()) <= limit:
+                            updates[name] = value.strip()
+                        else:
+                            field = name
+                            notice = local(f"Please use up to {limit} characters.",
+                                           f"Введите не больше {limit} символов.")
+                if "price" in changes:
+                    price = price_cents(changes["price"])
+                    if price:
+                        updates["price"] = price
+                    else:
+                        field = "price"
+                        notice = local("Enter a positive price in euros, for example €200 or 200.50.",
+                                       "Введите положительную цену, например 200 евро или 200,50.")
+                if field in updates:
+                    field = None
+                if updates:
+                    db.execute("""UPDATE listings SET title=COALESCE(?, title), price=COALESCE(?, price),
+                                  description=COALESCE(?, description) WHERE id=?""",
+                               (*(updates.get(name) for name in FIELDS), listing_id))
+                db.execute("UPDATE users SET edit_field=? WHERE id=?", (field, user_id))
+                reply = changes.get("reply")
+                if not notice and isinstance(reply, str):
+                    notice = reply.strip()[:350]
+                if not notice and not updates:
+                    notice = local("Tell me what you want to add or change, or choose a field below.",
+                                   "Напишите, что хотите добавить или изменить, или выберите поле ниже.")
             count = db.execute("SELECT COUNT(*) FROM photos WHERE listing=?", (listing_id,)).fetchone()[0]
             row = db.execute("SELECT * FROM listings WHERE id=?", (listing_id,)).fetchone()
             db.commit()
-            self.preview(user_id, local, row, count)
+            self.draft_view(user_id, local, row, count, user["username"], field, notice)
 
-    def preview(self, user_id, local, row, count):
+    def draft_view(self, user_id, local, row, count, username, field=None, notice=""):
         listing_id = row["id"]
-        reason = f'\n{row["reason"]}' if row["reason"] else ""
-        hint = local("Send title, EUR price and description on separate lines. Add up to 10 photos. "
-                     "Reopen the draft to preview an album.",
-                     "Отправьте название, цену в EUR и описание отдельными строками. Добавьте до 10 фото. "
-                     "Чтобы увидеть альбом, снова откройте черновик.")
-        self.market.send(user_id, f"{self.card(row)}{reason}\n\n{count}/10\n{hint}", [
-            (local("Submit for review", "На модерацию"), f"submit:{listing_id}"),
-            (local("Clear photos", "Удалить фото"), f"clear:{listing_id}"),
-        ])
+        missing = next((name for name in FIELDS if not row[name]), None)
+        prompts = {
+            "title": local("What are you selling? You can also include the price and description.",
+                           "Что продаёте? Можно сразу указать цену и описание."),
+            "price": local("How much does it cost in euros?", "Сколько стоит вещь в евро?"),
+            "description": local("Describe the condition and any defects.",
+                                 "Опишите состояние вещи и заметные дефекты."),
+        }
+        buttons = []
+        messages = [notice, row["reason"] or ""]
+        if field or missing:
+            messages.append(prompts[field or missing])
+        elif not count:
+            messages.append(local("Add at least one photo. You can send up to 10.",
+                                  "Добавьте хотя бы одно фото. Можно отправить до десяти."))
+        elif not username:
+            messages.append(local("Set a public username in Telegram Settings, then open the draft again.",
+                                  "Задайте публичное имя в настройках Telegram и снова откройте черновик."))
+        else:
+            messages.append(self.card(row))
+            buttons.append((local("Submit for review", "На модерацию"), f"submit:{listing_id}"))
+        for name, label in zip(FIELDS, (local("Edit title", "Изменить название"),
+                                       local("Edit price", "Изменить цену"),
+                                       local("Edit description", "Изменить описание"))):
+            if row[name]:
+                buttons.append((label, f"{name}:{listing_id}"))
+        if count:
+            buttons.extend([
+                (local(f"View photos · {count}/10", f"Посмотреть фото · {count}/10"), f"photos:{listing_id}"),
+                (local("Remove all photos", "Удалить все фото"), f"clear:{listing_id}"),
+            ])
+        self.market.send(user_id, "\n\n".join(message for message in messages if message), buttons)
 
     def show_photos(self, db, listing, chat, bot):
         for photo in db.execute("SELECT file FROM photos WHERE listing=? ORDER BY message", (listing,)):

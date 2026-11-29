@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY, lang TEXT, accepted INTEGER NOT NULL DEFAULT 0,
-    zone TEXT, username TEXT, editing INTEGER
+    zone TEXT, username TEXT, editing INTEGER, edit_field TEXT
 );
 CREATE TABLE IF NOT EXISTS listings (
     id INTEGER PRIMARY KEY, seller INTEGER NOT NULL REFERENCES users(id),
@@ -41,6 +41,9 @@ class Store:
         with self.connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
+            db.execute("BEGIN IMMEDIATE")
+            if "edit_field" not in {column["name"] for column in db.execute("PRAGMA table_info(users)")}:
+                db.execute("ALTER TABLE users ADD COLUMN edit_field TEXT")
 
     @contextmanager
     def connect(self):
