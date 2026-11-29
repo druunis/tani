@@ -83,6 +83,8 @@ def interpret(key, text, expected, row, lang, photo=None):
                  "Use an attached photo for clearly visible garment type, pattern or color. "
                  "Only use seller-provided or legibly labeled brand and size. Never guess a size system. "
                  "Material, condition, price and Lisbon area must come from the seller's text. "
+                 "Only use a location for zone if the seller gives it as the listing or pickup area. "
+                 "Keep purchase location in the description when relevant, never use it as the pickup area. "
                  "Create a concise descriptive title and description in the seller's language from confirmed facts; preserve defects. "
                  "Keep size as supplied, without inferring EU or another system. "
                  "Once enough facts are provided, return the changes rather than asking for confirmation. "

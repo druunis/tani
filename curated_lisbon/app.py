@@ -14,6 +14,7 @@ from .dialogue import ATTRIBUTES, FIELDS, LIMITS, TRANSLATIONS, extract, price_c
 from .images import edit_photo, prepare_photo, product_photo
 from .store import Store
 from .telegram import Telegram, TelegramError
+from .transcription import MAX_VOICE_BYTES, transcribe_voice
 
 ZONES = ("Estrela", "Alvalade", "Alcântara", "Campo de Ourique", "Lisboa", "Cascais",
          "Oeiras", "Sintra", "Amadora", "Loures", "Odivelas", "Almada", "Seixal", "Príncipe Real")
@@ -231,6 +232,11 @@ class Marketplace:
                                    (listing_id,)).fetchone()
                 return self.draft_view(user_id, local, row, count, user["username"], field,
                                        cover=(cover["processed"] or cover["file"]) if cover else None)
+            voice = message.get("voice")
+            if voice and not user["editing"]:
+                return send("Open a listing draft first, then send your voice note.",
+                            "Сначала откройте черновик, затем отправьте голосовое сообщение.",
+                            [(local("Sell an item", "Продать вещь"), "sell")])
             if text.startswith("/") or not user["editing"]:
                 if user["editing"] and text in ("/start", "/cancel"):
                     db.execute("UPDATE users SET editing=NULL, edit_field=NULL, replace_photo=NULL WHERE id=?", (user_id,))
@@ -248,6 +254,25 @@ class Marketplace:
             notice = ""
             photo_id = None
             photo = None
+            if voice:
+                key = os.environ.get("OPENAI_API_KEY")
+                if not key:
+                    return send("Voice transcription is unavailable. You can type your listing details.",
+                                "Распознавание голоса недоступно. Напишите данные объявления текстом.")
+                if voice.get("file_size", 0) > MAX_VOICE_BYTES:
+                    return send("This voice note is too large. Send a shorter recording.",
+                                "Голосовое сообщение слишком большое. Отправьте более короткую запись.")
+                db.commit()
+                try:
+                    audio = self.market.download(voice["file_id"], max_bytes=MAX_VOICE_BYTES)
+                    text = transcribe_voice(key, audio) if audio else ""
+                except (OSError, ValueError, KeyError, TelegramError) as error:
+                    logging.warning("Listing voice transcription failed (%s)", type(error).__name__)
+                    text = ""
+                if not text:
+                    return send("I couldn't transcribe that voice note. Try again or type the details.",
+                                "Не удалось распознать голосовое сообщение. Попробуйте ещё раз или напишите текстом.")
+                notice = local("Voice note transcribed.", "Голосовое сообщение распознано.")
             if message.get("photo"):
                 upload = message["photo"][-1]["file_id"]
                 message_id = message["message_id"]
@@ -329,8 +354,8 @@ class Marketplace:
                     db.execute(f"UPDATE listings SET {assignments} WHERE id=?", (*updates.values(), listing_id))
                 db.execute("UPDATE users SET edit_field=? WHERE id=?", (field, user_id))
                 reply = changes.get("reply")
-                if not notice and isinstance(reply, str):
-                    notice = reply.strip()[:350]
+                if isinstance(reply, str) and (not notice or voice):
+                    notice = "\n".join(part for part in (notice, reply.strip()[:350]) if part)
                 if not notice and not updates:
                     notice = local("Tell me what you want to add or change, or choose a field below.",
                                    "Напишите, что хотите добавить или изменить, или выберите поле ниже.")
@@ -357,6 +382,8 @@ class Marketplace:
         messages = [notice, row["reason"] or ""]
         if field or missing:
             messages.append(prompts[field or missing])
+            if not field and missing == "title" and os.environ.get("OPENAI_API_KEY"):
+                messages.append(local("You can also send a voice note.", "Можно отправить голосовое сообщение."))
         elif not count:
             messages.append(local("Add at least one photo. You can send up to 10.",
                                   "Добавьте хотя бы одно фото. Можно отправить до десяти."))

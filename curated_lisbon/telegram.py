@@ -45,10 +45,15 @@ class Telegram:
             raise TelegramError(result["error_code"], result.get("parameters", {}).get("retry_after"))
         return result["result"]
 
-    def download(self, file_id):
+    def download(self, file_id, *, max_bytes=None):
         path = self.call("getFile", file_id=file_id)["file_path"]
         with urlopen(f"https://api.telegram.org/file/bot{self.token}/{path}", timeout=20) as response:
-            return response.read()
+            if max_bytes is None:
+                return response.read()
+            data = response.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise ValueError("Telegram file exceeds size limit")
+            return data
 
     def send(self, chat, text, buttons=(), *, keyboard=()):
         fields = {"chat_id": chat, "text": text}
