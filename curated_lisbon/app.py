@@ -20,6 +20,7 @@ MARKET_MENU = (
     ("sell", "➕ Sell an item", "➕ Продать вещь"),
     ("mine", "📋 My listings", "📋 Мои объявления"),
 )
+CATALOG_PAGE_SIZE = 4
 
 
 class Marketplace:
@@ -104,26 +105,43 @@ class Marketplace:
                     for start in range(0, max(len(buttons), 1), 20):
                         send("My listings", "Мои объявления", buttons[start:start + 20])
                     return
-            if action == "browse" or text == "/catalog":
-                rows = db.execute("""SELECT * FROM listings WHERE status='published' AND expires>?
-                                     ORDER BY id DESC LIMIT 20""", (self.store.now(),)).fetchall()
-                return send("New arrivals" if rows else "No published items yet.",
-                            "Новые объявления" if rows else "Пока нет опубликованных объявлений.",
-                            [((r["title"] or "")[:60], f'item:{r["id"]}') for r in rows])
-            match = re.fullmatch(r"(item|own|edit|revise|submit|clear|photos|title|price|description):([0-9]{1,18})", action)
+            page = re.fullmatch(r"browse:([0-9]{1,19})", action)
+            if action == "browse" or text == "/catalog" or page:
+                db.commit()
+                return self.catalog(db, user_id, local, page[1] if page else None)
+            match = re.fullmatch(
+                r"(item|album|own|edit|revise|submit|clear|photos|title|price|description):([0-9]{1,19})", action
+            )
             if match:
                 verb, listing_id = match.groups()
                 row = db.execute("SELECT * FROM listings WHERE id=?", (listing_id,)).fetchone()
-                if row is None or (verb != "item" and row["seller"] != user_id):
+                if row is None or (verb not in ("item", "album") and row["seller"] != user_id):
                     return send("Listing unavailable.", "Объявление недоступно.")
-                if verb == "item":
+                if verb in ("item", "album"):
                     db.commit()
-                    if row["status"] != "published" or row["expires"] <= self.store.now():
+                    if row["status"] != "published" or not row["expires"] or row["expires"] <= self.store.now():
                         return send("Listing unavailable.", "Объявление недоступно.")
-                    self.show_photos(db, listing_id, user_id, self.market)
+                    photos = [p["file"] for p in db.execute(
+                        "SELECT file FROM photos WHERE listing=? ORDER BY message LIMIT 10", (listing_id,)
+                    )]
+                    if verb == "album" and len(photos) > 1:
+                        return self.market.call("sendMediaGroup", chat_id=user_id, media=[
+                            {"type": "photo", "media": photo} for photo in photos
+                        ])
                     username = db.execute("SELECT username FROM users WHERE id=?", (row["seller"],)).fetchone()[0]
-                    contact = f"\n\nhttps://t.me/{username}" if username else ""
-                    return self.market.send(user_id, self.card(row) + contact)
+                    buttons = []
+                    if username:
+                        buttons.append({"text": local("Message seller", "Написать продавцу"),
+                                        "url": f"https://t.me/{username}"})
+                    if len(photos) > 1:
+                        buttons.append({"text": local("View all photos", "Посмотреть все фото"),
+                                        "callback_data": f"album:{listing_id}"})
+                    buttons.append({"text": local("Catalog", "Каталог"), "callback_data": "browse"})
+                    details = self.card(row)
+                    if photos and len(details.encode("utf-16-le")) // 2 > 1024:
+                        self.send_buyer_card(user_id, details.split("\n\n", 1)[0], [], photos[0])
+                        photos = []
+                    return self.send_buyer_card(user_id, details, buttons, photos[0] if photos else None)
                 if verb == "own":
                     db.commit()
                     return self.market.send(user_id, self.card(row) + "\n\n" + local(*STATUSES[row["status"]]))
@@ -255,6 +273,43 @@ class Marketplace:
                 (local("Remove all photos", "Удалить все фото"), f"clear:{listing_id}"),
             ])
         self.market.send(user_id, "\n\n".join(message for message in messages if message), buttons)
+
+    def catalog(self, db, user_id, local, before):
+        rows = db.execute("""
+            SELECT listings.*,
+                (SELECT file FROM photos WHERE listing = listings.id ORDER BY message LIMIT 1) AS cover
+            FROM listings
+            WHERE status = 'published' AND expires > ? AND (? IS NULL OR id < ?)
+            ORDER BY id DESC LIMIT ?
+        """, (self.store.now(), before, before, CATALOG_PAGE_SIZE + 1)).fetchall()
+        if not rows:
+            return self.market.send(user_id, local(
+                "No more listings." if before else "No published items yet.",
+                "Больше объявлений нет." if before else "Пока нет опубликованных объявлений.",
+            ))
+        for index, row in enumerate(rows[:CATALOG_PAGE_SIZE]):
+            buttons = [{"text": local("View item", "Открыть объявление"),
+                        "callback_data": f'item:{row["id"]}'}]
+            if index == CATALOG_PAGE_SIZE - 1 and len(rows) > CATALOG_PAGE_SIZE:
+                buttons.append({"text": local("Show more", "Показать ещё"),
+                                "callback_data": f'browse:{row["id"]}'})
+            title = " ".join((row["title"] or local("Untitled item", "Без названия")).split())[:150]
+            price = row["price"]
+            amount = f"€{price // 100}.{price % 100:02d}" if price is not None else "—"
+            self.send_buyer_card(user_id, f'{title}\n{amount} · {row["zone"]}', buttons, row["cover"])
+
+    def send_buyer_card(self, user_id, text, buttons, photo):
+        fields = {"chat_id": user_id}
+        if buttons:
+            fields["reply_markup"] = {"inline_keyboard": [[button] for button in buttons]}
+        if photo:
+            try:
+                return self.market.call("sendPhoto", photo=photo, caption=text, **fields)
+            except TelegramError as error:
+                if error.code != 400:
+                    raise
+                logging.warning("Unable to show listing cover; sending text card")
+        return self.market.call("sendMessage", text=text, **fields)
 
     def show_photos(self, db, listing, chat, bot):
         for photo in db.execute("SELECT file FROM photos WHERE listing=? ORDER BY message", (listing,)):
