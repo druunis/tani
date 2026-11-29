@@ -7,7 +7,7 @@ from .dialogue import ATTRIBUTES, TRANSLATIONS
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY, lang TEXT, accepted INTEGER NOT NULL DEFAULT 0,
-    zone TEXT, username TEXT, editing INTEGER, edit_field TEXT
+    zone TEXT, username TEXT, editing INTEGER, edit_field TEXT, replace_photo INTEGER
 );
 CREATE TABLE IF NOT EXISTS listings (
     id INTEGER PRIMARY KEY, seller INTEGER NOT NULL REFERENCES users(id),
@@ -60,8 +60,16 @@ class Store:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
             db.execute("BEGIN IMMEDIATE")
-            if "edit_field" not in {column["name"] for column in db.execute("PRAGMA table_info(users)")}:
+            user_columns = {column["name"] for column in db.execute("PRAGMA table_info(users)")}
+            if "edit_field" not in user_columns:
                 db.execute("ALTER TABLE users ADD COLUMN edit_field TEXT")
+            if "replace_photo" not in user_columns:
+                db.execute("ALTER TABLE users ADD COLUMN replace_photo INTEGER")
+            photo_columns = {column["name"] for column in db.execute("PRAGMA table_info(photos)")}
+            if "processed" not in photo_columns:
+                db.execute("ALTER TABLE photos ADD COLUMN processed TEXT")
+            if "cover" not in photo_columns:
+                db.execute("ALTER TABLE photos ADD COLUMN cover INTEGER NOT NULL DEFAULT 0")
             columns = {column["name"] for column in db.execute("PRAGMA table_info(listings)")}
             for name in (*ATTRIBUTES, *TRANSLATIONS):
                 if name not in columns:

@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from PIL import Image
 
 from .dialogue import ATTRIBUTES, FIELDS, LIMITS, TRANSLATIONS, extract, price_cents
-from .images import prepare_photo
+from .images import prepare_photo, product_photo
 from .store import Store
 from .telegram import Telegram, TelegramError
 
@@ -131,11 +131,34 @@ class Marketplace:
                          [(row["title"][:60], f'item:{row["id"]}') for row in rows[i:i + 20]])
                 return
             buyer_action = re.fullmatch(
-                r"(item|album|contact|today|location|similar|reserve|release|save|unsave|report):([0-9]{1,19})", action
+                r"(item|album|editedalbum|contact|today|location|similar|reserve|release|save|unsave|report):([0-9]{1,19})", action
             )
             if buyer_action:
                 verb, listing_id = buyer_action.groups()
                 return self.buyer_update(db, user, local, verb, listing_id)
+            photo_action = re.fullmatch(r"(cover|replace|original):([0-9]{1,19}):([0-9]{1,19})", action)
+            if photo_action:
+                verb, listing, photo_message = photo_action.groups()
+                selected = db.execute("""SELECT p.message FROM photos p JOIN listings l ON l.id=p.listing
+                                         WHERE p.listing=? AND p.message=? AND l.seller=?
+                                         AND l.status IN ('draft','changes')""",
+                                      (listing, photo_message, user_id)).fetchone()
+                if not selected:
+                    return send("Photo is no longer editable.", "Фото уже недоступно для изменения.")
+                if verb == "replace":
+                    db.execute("""UPDATE users SET edit_field=CASE WHEN editing=? THEN edit_field END,
+                                  editing=?, replace_photo=? WHERE id=?""",
+                               (listing, listing, photo_message, user_id))
+                    return send("Send a new photo to replace this one.",
+                                "Отправьте новое фото взамен этого.",
+                                [(local("Back to photos", "К фотографиям"), f"photos:{listing}")])
+                if verb == "cover":
+                    db.execute("UPDATE photos SET cover=(message=?) WHERE listing=?", (photo_message, listing))
+                    return send("Cover updated.", "Обложка обновлена.",
+                                [(local("Back to draft", "К черновику"), f"edit:{listing}")])
+                db.execute("UPDATE photos SET processed=NULL WHERE listing=? AND message=?", (listing, photo_message))
+                return send("The original will be used for this photo.", "Для этого фото будет использован оригинал.",
+                            [(local("Back to photos", "К фотографиям"), f"photos:{listing}")])
             match = re.fullmatch(r"(own|edit|revise|submit|clear|photos|title|price|description):([0-9]{1,19})", action)
             if match:
                 verb, listing_id = match.groups()
@@ -159,30 +182,32 @@ class Marketplace:
                 field = user["edit_field"] if user["editing"] == row["id"] else None
                 if verb == "edit" or verb in FIELDS:
                     field = verb if verb in FIELDS else field
-                    db.execute("UPDATE users SET editing=?, edit_field=? WHERE id=?",
+                    db.execute("UPDATE users SET editing=?, edit_field=?, replace_photo=NULL WHERE id=?",
                                (listing_id, field, user_id))
                 if verb == "clear":
                     db.execute("DELETE FROM photos WHERE listing=?", (listing_id,))
                 count = db.execute("SELECT COUNT(*) FROM photos WHERE listing=?", (listing_id,)).fetchone()[0]
                 if verb == "submit":
                     if field or not all((count, row["title"], row["description"], row["price"], user["username"])):
-                        db.execute("UPDATE users SET editing=?, edit_field=? WHERE id=?",
+                        db.execute("UPDATE users SET editing=?, edit_field=?, replace_photo=NULL WHERE id=?",
                                    (listing_id, field, user_id))
                         db.commit()
                         return self.draft_view(user_id, local, row, count, user["username"], field)
                     db.execute("UPDATE listings SET status='pending', reason=NULL, submission=submission+1 WHERE id=?", (listing_id,))
-                    db.execute("UPDATE users SET editing=NULL, edit_field=NULL WHERE id=? AND editing=?", (user_id, listing_id))
+                    db.execute("UPDATE users SET editing=NULL, edit_field=NULL, replace_photo=NULL WHERE id=? AND editing=?", (user_id, listing_id))
                     return send("Sent for curator review.", "Отправлено на модерацию.")
+                if verb in ("photos", "clear"):
+                    db.execute("UPDATE users SET replace_photo=NULL WHERE id=? AND editing=?", (user_id, listing_id))
                 db.commit()
                 if verb == "photos":
-                    self.show_photos(db, listing_id, user_id, self.market)
-                cover = db.execute("SELECT file FROM photos WHERE listing=? ORDER BY message LIMIT 1",
+                    return self.manage_photos(db, user_id, local, listing_id)
+                cover = db.execute("SELECT file, processed FROM photos WHERE listing=? ORDER BY cover DESC, message LIMIT 1",
                                    (listing_id,)).fetchone()
                 return self.draft_view(user_id, local, row, count, user["username"], field,
-                                       cover=cover["file"] if cover and verb != "photos" else None)
+                                       cover=(cover["processed"] or cover["file"]) if cover else None)
             if text.startswith("/") or not user["editing"]:
                 if user["editing"] and text in ("/start", "/cancel"):
-                    db.execute("UPDATE users SET editing=NULL, edit_field=NULL WHERE id=?", (user_id,))
+                    db.execute("UPDATE users SET editing=NULL, edit_field=NULL, replace_photo=NULL WHERE id=?", (user_id,))
                 labels = [local(en, ru) for _, en, ru in MARKET_MENU]
                 db.commit()
                 return self.market.send(user_id, local("What would you like to do?", "Что хотите сделать?"),
@@ -198,12 +223,27 @@ class Marketplace:
             photo_id = None
             photo = None
             if message.get("photo"):
-                inserted = db.execute("""INSERT OR IGNORE INTO photos(listing, message, file)
+                upload = message["photo"][-1]["file_id"]
+                message_id = message["message_id"]
+                replacement = user["replace_photo"]
+                if replacement:
+                    inserted = db.execute("""UPDATE OR IGNORE photos SET message=?, file=?, processed=NULL,
+                                             cover=(message=(SELECT message FROM photos WHERE listing=?
+                                                            ORDER BY cover DESC, message LIMIT 1))
+                                             WHERE listing=? AND message=? AND NOT EXISTS (
+                                                 SELECT 1 FROM photos WHERE listing=? AND message=?
+                                             )""", (message_id, upload, listing_id, listing_id, replacement,
+                                                     listing_id, message_id)).rowcount
+                    db.execute("UPDATE users SET replace_photo=NULL WHERE id=?", (user_id,))
+                else:
+                    inserted = db.execute("""INSERT OR IGNORE INTO photos(listing, message, file)
                                           SELECT ?, ?, ? WHERE (SELECT COUNT(*) FROM photos WHERE listing=?) < 10""",
-                                      (listing_id, message["message_id"],
-                                       message["photo"][-1]["file_id"], listing_id)).rowcount
+                                          (listing_id, message_id, upload, listing_id)).rowcount
+                if inserted:
+                    db.commit()
+                    self.process_upload(db, user_id, local, listing_id, message_id, upload)
                 count = db.execute("SELECT COUNT(*) FROM photos WHERE listing=?", (listing_id,)).fetchone()[0]
-                notice = (local(f"Photo added · {count}/10", f"Фото добавлено · {count}/10") if inserted
+                notice = (local(f"Photo saved · {count}/10", f"Фото сохранено · {count}/10") if inserted
                           else local(f"Photos · {count}/10", f"Фото · {count}/10"))
                 text = message.get("caption", "")
                 if inserted and (count == 1 or text):
@@ -214,7 +254,7 @@ class Marketplace:
                     return send("Please shorten your message to 3,500 characters.",
                                 "Сократите сообщение до 3500 символов.")
                 if text and not photo_id and not row["category"] and os.environ.get("OPENAI_API_KEY"):
-                    cover = db.execute("SELECT file FROM photos WHERE listing=? ORDER BY message LIMIT 1",
+                    cover = db.execute("SELECT file, processed FROM photos WHERE listing=? ORDER BY cover DESC, message LIMIT 1",
                                        (listing_id,)).fetchone()
                     photo_id = cover["file"] if cover else None
                 db.commit()
@@ -270,11 +310,11 @@ class Marketplace:
             count = db.execute("SELECT COUNT(*) FROM photos WHERE listing=?", (listing_id,)).fetchone()[0]
             row = db.execute("SELECT * FROM listings WHERE id=?", (listing_id,)).fetchone()
             db.commit()
-            cover = db.execute("SELECT file FROM photos WHERE listing=? ORDER BY message LIMIT 1",
+            cover = db.execute("SELECT file, processed FROM photos WHERE listing=? ORDER BY cover DESC, message LIMIT 1",
                                (listing_id,)).fetchone()
             self.draft_view(user_id, local, row, count, user["username"], field, notice,
-                            cover=cover["file"] if cover else None,
-                            prepared=photo if cover and cover["file"] == photo_id else None)
+                            cover=(cover["processed"] or cover["file"]) if cover else None,
+                            prepared=photo if cover and not cover["processed"] and cover["file"] == photo_id else None)
 
     def draft_view(self, user_id, local, row, count, username, field=None, notice="", cover=None, prepared=None):
         listing_id = row["id"]
@@ -306,7 +346,7 @@ class Marketplace:
                 buttons.append((label, f"{name}:{listing_id}"))
         if count:
             buttons.extend([
-                (local(f"View photos · {count}/10", f"Посмотреть фото · {count}/10"), f"photos:{listing_id}"),
+                (local(f"Manage photos · {count}/10", f"Управлять фото · {count}/10"), f"photos:{listing_id}"),
                 (local("Remove all photos", "Удалить все фото"), f"clear:{listing_id}"),
             ])
         text = "\n\n".join(message for message in messages if message)
@@ -393,15 +433,15 @@ class Marketplace:
                         "Похожие вещи" if rows else "Похожих активных объявлений пока нет.",
                         [(item["title"][:60], f'item:{item["id"]}') for item in rows] + back)
 
-        photos = [photo["file"] for photo in db.execute(
-            "SELECT file FROM photos WHERE listing=? ORDER BY message LIMIT 10", (listing,)
-        )]
-        if verb == "album":
+        assets = db.execute("""SELECT file, processed FROM photos WHERE listing=?
+                               ORDER BY cover DESC, message LIMIT 10""", (listing,)).fetchall()
+        photos = [asset["file"] if verb == "album" else asset["processed"] or asset["file"] for asset in assets]
+        if verb in ("album", "editedalbum"):
             if len(photos) > 1:
                 return self.market.call("sendMediaGroup", chat_id=buyer, media=[
                     {"type": "photo", "media": photo} for photo in photos
                 ])
-            return self.send_buyer_card(buyer, local("Original photo", "Исходное фото") if photos else
+            return self.send_buyer_card(buyer, local("Listing photo", "Фото объявления") if photos else
                                         local("No photos available.", "Нет доступных фото."), [], photos[0] if photos else None)
 
         saved = db.execute("SELECT 1 FROM favourites WHERE buyer=? AND listing=?", (buyer, listing)).fetchone()
@@ -430,6 +470,8 @@ class Marketplace:
         else:
             button("Add to favourites", "В избранное", "save")
         button("Show location", "Показать район", "location")
+        if len(photos) > 1:
+            button("View gallery", "Галерея", "editedalbum")
         if photos:
             button("View original photos", "Исходные фото", "album")
         button("Find similar items", "Похожие вещи", "similar")
@@ -451,7 +493,8 @@ class Marketplace:
     def catalog(self, db, user_id, local, lang, before):
         rows = db.execute("""
             SELECT listings.*,
-                (SELECT file FROM photos WHERE listing = listings.id ORDER BY message LIMIT 1) AS cover
+                (SELECT COALESCE(processed, file) FROM photos WHERE listing = listings.id
+                 ORDER BY cover DESC, message LIMIT 1) AS cover
             FROM listings
             WHERE status = 'published' AND expires > ? AND (? IS NULL OR id < ?)
             ORDER BY id DESC LIMIT ?
@@ -488,12 +531,43 @@ class Marketplace:
                 logging.warning("Unable to show listing cover; sending text card")
         return self.market.call("sendMessage", text=text, **fields)
 
-    def show_photos(self, db, listing, chat, bot):
-        for photo in db.execute("SELECT file FROM photos WHERE listing=? ORDER BY message", (listing,)):
+    def process_upload(self, db, user_id, local, listing, message, original):
+        try:
+            processed = product_photo(self.market.download(original))
+            if not processed:
+                return
+            preview = self.market.call("sendPhoto", chat_id=user_id, photo_bytes=processed,
+                                       caption=local("Processed preview", "Фото после обработки"))
+        except (OSError, ValueError, Image.DecompressionBombError, TelegramError):
+            logging.warning("Unable to process listing photo")
+            return
+        if isinstance(preview, dict) and preview.get("photo"):
+            db.execute("UPDATE photos SET processed=? WHERE listing=? AND message=?",
+                       (preview["photo"][-1]["file_id"], listing, message))
+            db.commit()
+
+    def manage_photos(self, db, user_id, local, listing):
+        assets = db.execute("SELECT * FROM photos WHERE listing=? ORDER BY cover DESC, message", (listing,)).fetchall()
+        for index, asset in enumerate(assets):
+            ref = f'{listing}:{asset["message"]}'
+            buttons = [{"text": local("Replace photo", "Заменить фото"), "callback_data": f"replace:{ref}"}]
+            if index:
+                buttons.append({"text": local("Set as cover", "Сделать обложкой"), "callback_data": f"cover:{ref}"})
+            if asset["processed"]:
+                buttons.append({"text": local("Use original", "Использовать оригинал"),
+                                "callback_data": f"original:{ref}"})
+            caption = local("Cover", "Обложка") if not index else local(f"Photo {index + 1}", f"Фото {index + 1}")
+            self.send_buyer_card(user_id, caption, buttons, asset["processed"] or asset["file"])
+        return self.market.send(user_id, local("Back to your draft", "Возврат к черновику"),
+                                [(local("Back to draft", "К черновику"), f"edit:{listing}")])
+
+    def show_photos(self, db, listing, chat, bot, *, edited=False):
+        for photo in db.execute("SELECT file, processed FROM photos WHERE listing=? ORDER BY cover DESC, message", (listing,)):
+            file_id = (photo["processed"] or photo["file"]) if edited else photo["file"]
             if bot is self.market:
-                bot.call("sendPhoto", chat_id=chat, photo=photo["file"])
+                bot.call("sendPhoto", chat_id=chat, photo=file_id)
             else:
-                bot.call("sendPhoto", chat_id=chat, photo_bytes=self.market.download(photo["file"]))
+                bot.call("sendPhoto", chat_id=chat, photo_bytes=self.market.download(file_id))
 
     def admin_update(self, actor, message, action):
         user_id = actor["id"]
@@ -524,7 +598,7 @@ class Marketplace:
                                     [("Refresh dashboard", "queue"), ("Reported listings", "reports")])
                 return self.next_review(db, user_id, page[1] if page else "0")
 
-            match = re.fullmatch(r"(review|approve|photos|edit|changes|reject|title|description|price|zone|brand|size|condition|category|material):([0-9]{1,19}):([0-9]{1,19})", action)
+            match = re.fullmatch(r"(review|approve|photos|processed|edit|changes|reject|title|description|price|zone|brand|size|condition|category|material):([0-9]{1,19}):([0-9]{1,19})", action)
             if match:
                 verb, listing, submission = match.groups()
                 row = db.execute("""SELECT * FROM listings
@@ -540,9 +614,10 @@ class Marketplace:
                     db.commit()
                     return self.admin.send(user_id, "Published." if outcome else "Already reviewed.", queue_button)
                 db.commit()
-                if verb == "photos":
-                    self.show_photos(db, listing, user_id, self.admin)
-                    return self.admin.send(user_id, "Seller-uploaded photos", card_button)
+                if verb in ("photos", "processed"):
+                    self.show_photos(db, listing, user_id, self.admin, edited=verb == "processed")
+                    return self.admin.send(user_id, "Listing gallery" if verb == "processed" else
+                                           "Seller-uploaded photos", card_button)
                 if verb == "review":
                     return self.review_card(db, user_id, row)
                 if verb == "edit":
@@ -622,14 +697,16 @@ class Marketplace:
             ("Request changes", f"changes:{version}"),
             ("Reject", f"reject:{version}"),
         ]
+        if db.execute("SELECT 1 FROM photos WHERE listing=? AND processed IS NOT NULL LIMIT 1", (listing,)).fetchone():
+            buttons.append(("View processed photos", f"processed:{version}"))
         if db.execute("SELECT 1 FROM listings WHERE status='pending' AND id>? LIMIT 1", (listing,)).fetchone():
             buttons.append(("Next pending listing", f"next:{listing}"))
         buttons.append(("Back to dashboard", "queue"))
-        cover = db.execute("SELECT file FROM photos WHERE listing=? ORDER BY message LIMIT 1",
+        cover = db.execute("SELECT file, processed FROM photos WHERE listing=? ORDER BY cover DESC, message LIMIT 1",
                            (listing,)).fetchone()
         if cover:
             try:
-                photo = self.market.download(cover["file"])
+                photo = self.market.download(cover["processed"] or cover["file"])
                 if len(text.encode("utf-16-le")) // 2 <= 1024:
                     return self.admin.call("sendPhoto", chat_id=curator, caption=text, photo_bytes=photo,
                                            reply_markup={"inline_keyboard": [

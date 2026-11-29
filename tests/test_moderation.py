@@ -17,7 +17,7 @@ class ModerationTest(unittest.TestCase):
             db.executemany("""INSERT INTO listings(id,seller,title,price,description,zone,status,submission)
                               VALUES(?,1,'Vintage bag',14500,'A leather bag','Estrela',?,1)""",
                            [(1, "pending"), (2, "pending"), (3, "published"), (4, "rejected")])
-            db.execute("INSERT INTO photos VALUES(1,1,'original')")
+            db.execute("INSERT INTO photos(listing,message,file) VALUES(1,1,'original')")
         self.admin = Mock()
         self.market = Mock()
         self.market.download.return_value = b"original"

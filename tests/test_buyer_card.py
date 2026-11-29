@@ -18,7 +18,7 @@ class BuyerCardTest(unittest.TestCase):
             db.executemany("""INSERT INTO listings(id,seller,zone,status,expires,price,title,category,material,published)
                                VALUES(?,1,'Estrela',?, '2099-01-01',14500,?,'Bags','Leather','2026-01-01T00:00:00+00:00')""",
                            [(1, "published", "Vintage bag"), (2, "published", "Similar bag"), (3, "pending", "Hidden")])
-            db.execute("INSERT INTO photos VALUES(1,1,'original')")
+            db.execute("INSERT INTO photos(listing,message,file) VALUES(1,1,'original')")
         self.market = Mock()
         self.admin = Mock()
         self.app = Marketplace(self.store, self.market, self.admin, {4})
