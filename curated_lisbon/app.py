@@ -371,38 +371,138 @@ class Marketplace:
         user_id = actor["id"]
         if user_id not in self.staff:
             return self.admin.send(user_id, "Access restricted.")
-        text = message.get("text", "")
+        text = message.get("text", "").strip()
+        queue_button = [("Back to dashboard", "queue")]
         with self.store.connect() as db:
-            if text in ("/start", "/queue") or action == "queue":
-                rows = db.execute("SELECT id, title, submission FROM listings WHERE status='pending' ORDER BY id LIMIT 25")
-                return self.admin.send(user_id, "Moderation queue", [
-                    (f'#{r["id"]} {r["title"]}'[:60], f'review:{r["id"]}:{r["submission"]}') for r in rows
-                ])
-            match = re.fullmatch(r"(review|approve|photos):([0-9]{1,18}):([0-9]{1,18})", action)
+            page = re.fullmatch(r"next:([0-9]{1,19})", action)
+            if text in ("/start", "/queue", "/cancel") or action == "queue" or page:
+                db.execute("DELETE FROM curator_input WHERE curator=?", (user_id,))
+                db.commit()
+                if not page:
+                    counts = dict(db.execute("SELECT status, COUNT(*) FROM listings GROUP BY status"))
+                    self.admin.send(user_id, "Moderation dashboard\n\n"
+                                    f'Pending · {counts.get("pending", 0)}\n'
+                                    f'Approved · {counts.get("published", 0)}\n'
+                                    f'Rejected · {counts.get("rejected", 0)}',
+                                    [("Refresh dashboard", "queue")])
+                return self.next_review(db, user_id, page[1] if page else "0")
+
+            match = re.fullmatch(r"(review|approve|photos|edit|changes|reject|title|description|price|zone|brand|size|condition|category):([0-9]{1,19}):([0-9]{1,19})", action)
             if match:
                 verb, listing, submission = match.groups()
-                row = db.execute("SELECT * FROM listings WHERE id=? AND status='pending' AND submission=?", (listing, submission)).fetchone()
+                row = db.execute("""SELECT * FROM listings
+                                   WHERE id=? AND status='pending' AND submission=?""",
+                                 (listing, submission)).fetchone()
                 if row is None:
-                    return self.admin.send(user_id, "This listing has already been reviewed.")
+                    return self.admin.send(user_id, "This card is out of date. Open the dashboard.", queue_button)
+                card_button = [("Back to listing", f"review:{listing}:{submission}")]
+                if verb in ("approve", "review", "edit"):
+                    db.execute("DELETE FROM curator_input WHERE curator=?", (user_id,))
                 if verb == "approve":
                     outcome = self.store.review(db, listing, user_id, "published", None, submission)
                     db.commit()
-                    return self.admin.send(user_id, "Published." if outcome else "Already reviewed.")
-                if verb == "photos":
-                    return self.show_photos(db, listing, user_id, self.admin)
-                return self.admin.send(user_id, self.card(row) +
-                    f'\n\nSeller ID {row["seller"]}\n/reject {listing} {submission} reason\n/changes {listing} {submission} reason', [
-                        ("View seller photos", f"photos:{listing}:{submission}"), ("Approve", f"approve:{listing}:{submission}"),
-                        ("Back to queue", "queue"),
-                    ])
-            match = re.fullmatch(r"/(reject|changes) ([0-9]{1,18}) ([0-9]{1,18}) (.{1,500})", text.strip(), re.DOTALL)
-            if match:
-                verb, listing, submission, reason = match.groups()
-                decision = "rejected" if verb == "reject" else "changes"
-                outcome = self.store.review(db, listing, user_id, decision, reason.strip(), submission)
+                    return self.admin.send(user_id, "Published." if outcome else "Already reviewed.", queue_button)
                 db.commit()
-                return self.admin.send(user_id, "Decision saved." if outcome else "Already reviewed or unavailable.")
-            return self.admin.send(user_id, "Use /queue to review listings.")
+                if verb == "photos":
+                    self.show_photos(db, listing, user_id, self.admin)
+                    return self.admin.send(user_id, "Seller-uploaded photos", card_button)
+                if verb == "review":
+                    return self.review_card(db, user_id, row)
+                if verb == "edit":
+                    return self.admin.send(user_id, "Choose a field to edit.", [
+                        (name.title(), f"{name}:{listing}:{submission}")
+                        for name in (*FIELDS, *ATTRIBUTES, "zone")
+                    ] + card_button)
+                db.execute("""INSERT INTO curator_input VALUES (?, ?, ?, ?)
+                              ON CONFLICT(curator) DO UPDATE SET listing=excluded.listing,
+                              submission=excluded.submission, action=excluded.action""",
+                           (user_id, listing, submission, verb))
+                db.commit()
+                prompt = {
+                    "changes": "What should the seller change? Send a reason in one message.",
+                    "reject": "Why are you rejecting this listing? Send a reason in one message.",
+                    "price": "Send the new price in euros.",
+                    "zone": "Send the new area. Available areas: " + ", ".join(ZONES),
+                }
+                return self.admin.send(user_id, prompt.get(verb, f"Send the new {verb}."), card_button)
+
+            legacy = re.fullmatch(r"/(reject|changes) ([0-9]{1,18}) ([0-9]{1,18}) (.{1,500})", text, re.DOTALL)
+            pending = db.execute("SELECT * FROM curator_input WHERE curator=?", (user_id,)).fetchone()
+            if legacy:
+                verb, listing, submission, text = legacy.groups()
+                text = text.strip()
+            elif pending and text and not text.startswith("/"):
+                listing, submission, verb = pending["listing"], pending["submission"], pending["action"]
+            else:
+                return self.admin.send(user_id, "Open the dashboard to review listings.", queue_button)
+
+            if verb in ("reject", "changes"):
+                if not 1 <= len(text) <= 500:
+                    return self.admin.send(user_id, "Send a reason between 1 and 500 characters.")
+                decision = "rejected" if verb == "reject" else "changes"
+                updated = self.store.review(db, listing, user_id, decision, text, submission)
+            else:
+                limit = (LIMITS | ATTRIBUTES).get(verb)
+                value = text if limit and len(text) <= limit else None
+                if verb == "price":
+                    value = price_cents(text)
+                if verb == "zone":
+                    value = next((zone for zone in ZONES if zone.casefold() == text.casefold()), None)
+                if value is None:
+                    return self.admin.send(user_id, "Invalid value. Try again or tap Back to listing.",
+                                           [("Back to listing", f"review:{listing}:{submission}")])
+                # The field name comes from the validated set above, never from message text.
+                translations = f", {verb}_en=NULL, {verb}_ru=NULL" if verb in ("title", "description") else ""
+                updated = db.execute(f"""UPDATE listings SET {verb}=?, submission=submission+1{translations}
+                                        WHERE id=? AND status='pending' AND submission=? RETURNING *""",
+                                     (value, listing, submission)).fetchone()
+            db.execute("DELETE FROM curator_input WHERE curator=?", (user_id,))
+            db.commit()
+            if not updated:
+                return self.admin.send(user_id, "This card is out of date. Open the dashboard.", queue_button)
+            if verb in ("reject", "changes"):
+                return self.admin.send(user_id, "Decision saved. The seller will receive your reason.", queue_button)
+            return self.review_card(db, user_id, updated)
+
+    def next_review(self, db, curator, after):
+        row = db.execute("""SELECT * FROM listings WHERE status='pending' AND id>?
+                            ORDER BY id LIMIT 1""", (after,)).fetchone()
+        if row:
+            return self.review_card(db, curator, row)
+        return self.admin.send(curator, "No more pending listings." if after != "0" else "No pending listings.",
+                               [("Back to dashboard", "queue")] if after != "0" else [])
+
+    def review_card(self, db, curator, row):
+        listing = row["id"]
+        version = f'{listing}:{row["submission"]}'
+        seller = db.execute("SELECT username FROM users WHERE id=?", (row["seller"],)).fetchone()[0]
+        seller_label = f"@{seller}" if seller else f'#{row["seller"]}'
+        text = self.card(row) + f"\n\nPending review · Seller {seller_label}"
+        buttons = [
+            ("✓ Approve", f"approve:{version}"),
+            ("✎ Edit listing", f"edit:{version}"),
+            ("View originals", f"photos:{version}"),
+            ("Request changes", f"changes:{version}"),
+            ("Reject", f"reject:{version}"),
+        ]
+        if db.execute("SELECT 1 FROM listings WHERE status='pending' AND id>? LIMIT 1", (listing,)).fetchone():
+            buttons.append(("Next pending listing", f"next:{listing}"))
+        buttons.append(("Back to dashboard", "queue"))
+        cover = db.execute("SELECT file FROM photos WHERE listing=? ORDER BY message LIMIT 1",
+                           (listing,)).fetchone()
+        if cover:
+            try:
+                photo = self.market.download(cover["file"])
+                if len(text.encode("utf-16-le")) // 2 <= 1024:
+                    return self.admin.call("sendPhoto", chat_id=curator, caption=text, photo_bytes=photo,
+                                           reply_markup={"inline_keyboard": [
+                                               [{"text": label, "callback_data": action}]
+                                               for label, action in buttons
+                                           ]})
+                self.admin.call("sendPhoto", chat_id=curator, photo_bytes=photo)
+            except (OSError, TelegramError):
+                logging.warning("Unable to display moderation cover")
+        return self.admin.send(curator, text, buttons)
 
     def handle(self, name, update):
         callback = update.get("callback_query")

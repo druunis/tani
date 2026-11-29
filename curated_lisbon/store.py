@@ -26,6 +26,10 @@ CREATE TABLE IF NOT EXISTS reviews (
     listing INTEGER NOT NULL REFERENCES listings(id), curator INTEGER NOT NULL,
     decision TEXT NOT NULL, reason TEXT, created TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS curator_input (
+    curator INTEGER PRIMARY KEY, listing INTEGER NOT NULL REFERENCES listings(id),
+    submission INTEGER NOT NULL, action TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS offsets (
     bot TEXT PRIMARY KEY, next_update INTEGER NOT NULL
 );
